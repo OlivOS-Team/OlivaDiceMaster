@@ -19,7 +19,6 @@ import OlivaDiceMaster
 import OlivaDiceCore
 
 import time
-import shutil
 import re
 
 
@@ -214,10 +213,12 @@ def unity_reply(plugin_event, Proc):
                     flagReply=True,
                 )
             elif isMatchWordStart(tmp_reast_str, 'list', fullMatch=True):
-                tmp_api_data = OlivaDiceMaster.webTool.GETHttpJson2Dict(OlivaDiceMaster.data.OlivaDiceMaster_oopm_host)
-                tmp_api_data_model = None
-                if type(tmp_api_data) is dict and type(tmp_api_data.get('model')) is dict:
-                    tmp_api_data_model = tmp_api_data['model']
+                index_error = None
+                try:
+                    tmp_api_data_model = OlivaDiceMaster.webTool.get_index()
+                except OlivaDiceMaster.webTool.UpdateError as exc:
+                    tmp_api_data_model = None
+                    index_error = str(exc)
                 tmp_model_list = []
                 tmp_omodel_list = OlivaDiceCore.crossHook.dictHookList.get('model', [])
                 if type(tmp_omodel_list) is list:
@@ -238,6 +239,8 @@ def unity_reply(plugin_event, Proc):
                         )
                 if tmp_model_list:
                     tmp_reply_str_1 = '可选模块如下:\n%s' % '\n'.join(tmp_model_list)
+                    if index_error:
+                        tmp_reply_str_1 += '\n更新源访问失败：' + index_error
                     dictTValue['tMasterResult'] = tmp_reply_str_1
                     tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
                         dictStrCustom['strMasterReply'], dictTValue
@@ -247,102 +250,54 @@ def unity_reply(plugin_event, Proc):
                     tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
                         dictStrCustom['strMasterOopmApiFailed'], dictTValue
                     )
-                    replyMsg(plugin_event, tmp_reply_str)
+                    replyMsg(plugin_event, tmp_reply_str + ('：' + index_error if index_error else ''))
             elif isMatchWordStart(tmp_reast_str, 'get'):
                 tmp_reast_str = getMatchWordStartRight(tmp_reast_str, 'get')
                 tmp_reast_str = skipSpaceStart(tmp_reast_str)
                 tmp_reast_str = tmp_reast_str.rstrip(' ')
                 tmp_get_model_name = tmp_reast_str
-                tmp_api_data = OlivaDiceMaster.webTool.GETHttpJson2Dict(OlivaDiceMaster.data.OlivaDiceMaster_oopm_host)
-                if tmp_api_data is not None:
-                    if 'model' in tmp_api_data:
-                        flag_need_update = False
-                        for tmp_api_data_model_this in tmp_api_data['model']:
-                            tmp_api_data_model = tmp_api_data['model'][tmp_api_data_model_this]
-                            tmp_api_data_model_branch = 'main'
-                            if 'command' in tmp_api_data_model[tmp_api_data_model_branch]:
-                                tmp_api_model_name = tmp_api_data_model[tmp_api_data_model_branch]['command']
-                                if tmp_get_model_name.lower() == tmp_api_model_name.lower():
-                                    flag_download = False
-                                    flag_copy = False
-                                    tmp_download_tmp_path = '%s/unity/update/%s.opk' % (
-                                        OlivaDiceCore.data.dataDirRoot,
-                                        tmp_api_model_name,
-                                    )
-                                    # 已装在子文件夹里的 opk 原地覆盖，避免根目录再装一份
-                                    (
-                                        tmp_plugin_exist_type,
-                                        tmp_plugin_actual_path,
-                                    ) = OlivaDiceMaster.msgReplyModel.find_plugin_path_recursive(
-                                        OlivaDiceMaster.data.pluginAppDir, tmp_api_model_name
-                                    )
-                                    if tmp_plugin_exist_type == 'opk' and tmp_plugin_actual_path is not None:
-                                        tmp_oopm_target_path = tmp_plugin_actual_path
-                                    else:
-                                        tmp_oopm_target_path = '%s/%s.opk' % (
-                                            OlivaDiceMaster.data.pluginAppDir,
-                                            tmp_api_model_name,
-                                        )
-                                    dictTValue['tMasterOopkNameList'] = tmp_api_data_model_this
-                                    if 'version' in tmp_api_data_model[tmp_api_data_model_branch]:
-                                        dictTValue['tMasterOopkNameList'] += ' ' + str(
-                                            tmp_api_data_model[tmp_api_data_model_branch]['version']
-                                        )
-                                    if 'svn' in tmp_api_data_model[tmp_api_data_model_branch]:
-                                        dictTValue['tMasterOopkNameList'] += (
-                                            '(' + str(tmp_api_data_model[tmp_api_data_model_branch]['svn']) + ')'
-                                        )
-                                    if tmp_plugin_exist_type == 'src':
-                                        tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
-                                            dictStrCustom['strMasterOopmGetSkipSrc'], dictTValue
-                                        )
-                                        replyMsg(plugin_event, tmp_reply_str)
-                                        return
-                                    if 'opk_path' in tmp_api_data_model[tmp_api_data_model_branch]:
-                                        tmp_omodel_ver_target_opk_path = tmp_api_data_model[tmp_api_data_model_branch][
-                                            'opk_path'
-                                        ]
-                                        flag_download = OlivaDiceMaster.webTool.GETHttpFile(
-                                            tmp_omodel_ver_target_opk_path, tmp_download_tmp_path
-                                        )
-                                    if not flag_download:
-                                        tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
-                                            dictStrCustom['strMasterOopmDownloadFailed'], dictTValue
-                                        )
-                                        replyMsg(plugin_event, tmp_reply_str)
-                                        flag_done = False
-                                        flag_done_this = False
-                                        return
-                                    try:
-                                        shutil.copyfile(tmp_download_tmp_path, tmp_oopm_target_path)
-                                        flag_copy = True
-                                    except Exception:
-                                        flag_copy = False
-                                    if not flag_copy:
-                                        tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
-                                            dictStrCustom['strMasterOopmCopyFailed'], dictTValue
-                                        )
-                                        replyMsg(plugin_event, tmp_reply_str)
-                                        flag_done = False  # NOQA: F841
-                                        flag_done_this = False  # NOQA: F841
-                                        return
-                                    tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
-                                        dictStrCustom['strMasterOopmGet'], dictTValue
-                                    )
-                                    replyMsg(plugin_event, tmp_reply_str)
-                                    flag_need_update = True
-                        if not flag_need_update:
-                            dictTValue['tMasterOopkNameList'] = tmp_get_model_name
-                            tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
-                                dictStrCustom['strMasterOopmGetNone'], dictTValue
-                            )
-                            replyMsg(plugin_event, tmp_reply_str)
-                            return
-                else:
-                    tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
+                try:
+                    models = OlivaDiceMaster.webTool.get_index()
+                except OlivaDiceMaster.webTool.UpdateError as exc:
+                    msg = OlivaDiceCore.msgCustomManager.formatReplySTR(
                         dictStrCustom['strMasterOopmApiFailed'], dictTValue
                     )
-                    replyMsg(plugin_event, tmp_reply_str)
+                    replyMsg(plugin_event, '%s：%s' % (msg, exc))
+                    return
+                for name, model in models.items():
+                    info = model['main']
+                    command = info.get('command')
+                    if not isinstance(command, str) or command.lower() != tmp_get_model_name.lower():
+                        continue
+                    dictTValue['tMasterOopkNameList'] = name
+                    if 'version' in info:
+                        dictTValue['tMasterOopkNameList'] += ' ' + str(info['version'])
+                    if 'svn' in info:
+                        dictTValue['tMasterOopkNameList'] += '(%s)' % info['svn']
+                    # 已装在子文件夹里的 opk 原地更新；源码插件不能被替换。
+                    base = OlivaDiceMaster.data.pluginAppDir
+                    kind, target = OlivaDiceMaster.msgReplyModel.find_plugin_path_recursive(base, command)
+                    if kind == 'src':
+                        key = 'strMasterOopmGetSkipSrc'
+                    else:
+                        if target is None:
+                            target = '%s/%s.opk' % (base, command)
+                        try:
+                            OlivaDiceMaster.webTool.install_opk(model, command, target)
+                        except OlivaDiceMaster.webTool.UpdateError as exc:
+                            msg = OlivaDiceCore.msgCustomManager.formatReplySTR(
+                                dictStrCustom['strMasterOopmDownloadFailed'], dictTValue
+                            )
+                            replyMsg(plugin_event, '%s：%s' % (msg, exc))
+                            return
+                        key = 'strMasterOopmGet'
+                    msg = OlivaDiceCore.msgCustomManager.formatReplySTR(dictStrCustom[key], dictTValue)
+                    replyMsg(plugin_event, msg)
+                    return
+                dictTValue['tMasterOopkNameList'] = tmp_get_model_name
+                replyMsg(plugin_event, OlivaDiceCore.msgCustomManager.formatReplySTR(
+                    dictStrCustom['strMasterOopmGetNone'], dictTValue
+                ))
             return
         elif flag_is_from_master and isMatchWordStart(tmp_reast_str, 'send', isCommand=True):
             tmp_reast_str = getMatchWordStartRight(tmp_reast_str, 'send')

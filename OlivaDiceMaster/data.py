@@ -14,11 +14,13 @@ _  / / /_  /  __  / __ | / /__  /| |_  / / /__  / _  /    __  __/
 @Desc      :   None
 """
 
-OlivaDiceMaster_ver = '3.0.35'
-OlivaDiceMaster_svn = 36
+OlivaDiceMaster_ver = '3.0.36'
+OlivaDiceMaster_svn = 37
 OlivaDiceMaster_ver_short = '%s(%s)' % (str(OlivaDiceMaster_ver), str(OlivaDiceMaster_svn))
 
-OlivaDiceMaster_oopm_host = 'http://api.dice.center/OlivaDiceVer'
+OOPM_DEFAULT_INDEX = 'https://api.dice.center/OlivaDiceVer/'
+OOPM_BACKUP_INDEX = 'https://raw.githubusercontent.com/OlivOS-Team/OlivaDiceCore/main/OlivOSPlaginManager.json'
+OlivaDiceMaster_oopm_host = OOPM_DEFAULT_INDEX
 
 globalProc = None
 

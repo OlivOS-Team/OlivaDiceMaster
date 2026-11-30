@@ -108,7 +108,8 @@ OlivaDice大师模块
 .oopm list 查看所有可选模块
 .oopm get [插件名称] 获取所选模块
 
-注：已安装的插件位于 plugin/app 的子文件夹中时，get 与 update 都会原地更新，不会重复安装""",
+注：子文件夹中的 OPK 原地更新，源码插件不会被替换。update 不会安装较低 SVN 的版本。
+list 与 show 只查询；索引和下载只接受经过证书验证的 HTTPS 连接。""",
     'send': """send反馈发送:
 对于普通用户
 .send [反馈消息] 发送反馈消息给Master
