@@ -28,32 +28,27 @@ def init_getCheckAPI(botDict: dict):
 def getCheckAPI(botDict: dict):
     while True:
         try:
-            flagSkip = False
-            webRes = None
-            for botDict_this in botDict:
-                if OlivaDiceCore.console.getConsoleSwitchByHash('masterAutoUpdate', botDict_this) != 1:
-                    flagSkip = True
-                webRes = None
-                webRes = OlivaDiceMaster.webTool.GETHttpJson2Dict(
-                    'http://api.oliva.icu/checkout/?hash=%s&version=%s'
-                    % (str(botDict_this), str(OlivaDiceCore.data.OlivaDiceCore_ver_short))
-                )
-            if not flagSkip and webRes is None:
-                if OlivaDiceMaster.data.globalProc is not None:
-                    OlivaDiceMaster.data.globalProc.log(
-                        3, '访问更新检测接口失败!', [('OlivaDice', 'default'), ('autoupdate', 'default')]
-                    )
-            if not flagSkip and webRes is not None and 'code' in webRes and webRes['code'] == 0:
-                if (
-                    ('data' in webRes)
-                    and ('svn' in webRes['data'])
-                    and (type(webRes['data']['svn']) is int)
-                    and (webRes['data']['svn'] > OlivaDiceCore.data.OlivaDiceCore_svn)
-                ):
+            # 任一账号关闭自动更新时，不能重载共享实例，也无需发送账号标识。
+            if botDict and all(
+                OlivaDiceCore.console.getConsoleSwitchByHash('masterAutoUpdate', bot) == 1 for bot in botDict
+            ):
+                svn = None
+                for bot in botDict:
+                    try:
+                        result = OlivaDiceMaster.webTool.checkout_svn(bot, OlivaDiceCore.data.OlivaDiceCore_ver_short)
+                    except OlivaDiceMaster.webTool.UpdateError as exc:
+                        if OlivaDiceMaster.data.globalProc is not None:
+                            OlivaDiceMaster.data.globalProc.log(
+                                3, '访问版本检测接口失败：%s' % exc,
+                                [('OlivaDice', 'default'), ('autoupdate', 'default')],
+                            )
+                        continue
+                    svn = result if svn is None else max(result, svn)
+                if svn is not None and svn > OlivaDiceCore.data.OlivaDiceCore_svn:
                     if OlivaDiceMaster.data.globalProc is not None:
                         OlivaDiceMaster.data.globalProc.log(
                             3,
-                            '检测到新版本: %s, 即将自动更新' % str(webRes['data']['svn']),
+                            '检测到新版本: %s, 即将自动更新' % svn,
                             [('OlivaDice', 'default'), ('autoupdate', 'default')],
                         )
                         replyMsg = OlivaDiceCore.msgReply.replyMsg
@@ -72,7 +67,7 @@ def getCheckAPI(botDict: dict):
                             replyMsg=replyMsg,
                             flagReply=False,
                         )
-                else:
+                elif svn is not None:
                     if OlivaDiceMaster.data.globalProc is not None:
                         OlivaDiceMaster.data.globalProc.log(
                             2, '当前已为最新版本', [('OlivaDice', 'default'), ('autoupdate', 'default')]
