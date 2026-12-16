@@ -1,0 +1,47 @@
+{
+  "$schema": "https://plugin.olivos.run/api/v1/feed/schemas/plugin-manifest.schema.json",
+  "schema_version": 1,
+  "namespace": "OlivaDiceMaster",
+  "summary": "OlivaDice 大师模块，提供高级骰主管理、模块安装与更新等功能。",
+  "description": "本模块为OlivaDice的大师模块，提供了更高级的骰主管理功能，其中的功能可能不是必须的，但是却是强大的，这些功能包括但不限于更新和安装新的模块。",
+  "category": "admin",
+  "tags": ["olivadice", "admin", "manager", "official"],
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/OlivOS-Team/OlivaDiceMaster",
+  "repository": "https://github.com/OlivOS-Team/OlivaDiceMaster",
+  "docs": "https://github.com/OlivOS-Team/OlivaDiceMaster#readme",
+  "issues": "https://github.com/OlivOS-Team/OlivaDiceMaster/issues",
+  "maintainers": [
+    {
+      "name": "OlivOS-Team",
+      "github": "OlivOS-Team",
+      "url": "https://github.com/OlivOS-Team"
+    }
+  ],
+  "compatibility": {
+    "min_olivos_svn": 190
+  },
+  "dependencies": {
+    "plugins": [
+      {
+        "namespace": "OlivaDiceCore",
+        "reason": "依赖青果核心的配置与事件处理能力"
+      }
+    ],
+    "optional_plugins": [],
+    "conflicts": [],
+    "python": [
+      {
+        "package": "requests",
+        "import_name": "requests",
+        "optional": false,
+        "builtin_expected": true,
+        "reason": "网络请求"
+      }
+    ]
+  },
+  "release": {
+    "asset_name": "OlivaDiceMaster.opk",
+    "tag_pattern": "^v?[0-9]+\\.[0-9]+\\.[0-9]+$"
+  }
+}
