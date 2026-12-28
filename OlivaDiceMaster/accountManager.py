@@ -14,19 +14,21 @@ _  / / /_  /  __  / __ | / /__  /| |_  / / /__  / _  /    __  __/
 @Desc      :   多账号连接管理模块
 """
 
-import copy
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 
 import OlivaDiceCore
 import OlivOS
 
 import OlivaDiceMaster
+from . import backup
 
 
 def get_bot_display_name(botHash, bot_info, plugin_event=None):
@@ -164,6 +166,7 @@ def checkCircularDependency(slaveBotHash, masterBotHash, relations):
     return False, ''
 
 
+@backup.lockedConfig()
 def linkAccount(slaveBotHash, masterBotHash, bot_info_dict=None):
     """
     建立主从关系（为从账号添加一个主账号）
@@ -212,6 +215,7 @@ def linkAccount(slaveBotHash, masterBotHash, bot_info_dict=None):
         return False, f'建立主从关系失败: {str(e)}'
 
 
+@backup.lockedConfig()
 def unlinkAccount(slaveBotHash, masterBotHash=None, bot_info_dict=None):
     """
     断开主从关系
@@ -228,10 +232,8 @@ def unlinkAccount(slaveBotHash, masterBotHash=None, bot_info_dict=None):
         if slaveBotHash in relations:
             # 是主账号，断开所有从账号与它的关系
             slave_count = len(relations[slaveBotHash])
-            if 'unity' in OlivaDiceCore.console.dictAccountRelationConfig:
-                if 'relations' in OlivaDiceCore.console.dictAccountRelationConfig['unity']:
-                    if slaveBotHash in OlivaDiceCore.console.dictAccountRelationConfig['unity']['relations']:
-                        del OlivaDiceCore.console.dictAccountRelationConfig['unity']['relations'][slaveBotHash]
+            for slave in tuple(relations[slaveBotHash]):
+                OlivaDiceCore.console.removeAccountRelation(slave, slaveBotHash)
             OlivaDiceCore.console.saveAccountRelationConfig()
             return True, f'已断开主从关系: 主账号 {slaveBotHash} 与 {slave_count} 个从账号的关系已断开'
 
@@ -335,129 +337,292 @@ def showAccountInfo(botHash, bot_info_dict, plugin_event=None):
         return f'获取账号信息失败: {str(e)}'
 
 
+def _accountPath(botHash):
+    if not botHash or botHash != botHash.rstrip(' .') or any(char in botHash for char in '/\\:\0'):
+        raise ValueError(f'无效账号 Hash: {botHash}')
+    return os.path.join(OlivaDiceCore.data.dataDirRoot, botHash)
+
+
+def _accountRecords(bot):
+    users = OlivaDiceCore.userConfig
+    records = getattr(users, 'iterAccountRecords', None)
+    if callable(records):
+        yield from records(bot)
+        return
+    # 旧版全量缓存可能含仅存在于其他账号目录的成员；另补入启动后新增的源文件。
+    for key, record in users.dictUserConfigData.items():
+        if not key.endswith('.tmp') and bot in record:
+            yield key, record
+    directory = os.path.join(_accountPath(bot), 'user')
+    if os.path.exists(directory):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.endswith('.tmp'):
+                    continue
+                record = _readRecord(entry.path)
+                if entry.name not in users.dictUserConfigData and bot in record:
+                    yield entry.name, record
+
+
 def exportAccountData(sourceBotHash, Proc, export_path=None):
-    """
-    压缩包导出账号数据
-    """
+    """压缩包导出账号数据。"""
     try:
-        source_dir = os.path.join(OlivaDiceCore.data.dataDirRoot, sourceBotHash)
-        if not os.path.exists(source_dir):
-            return False, f'源账号数据不存在: {sourceBotHash}'
-        export_root = OlivaDiceMaster.data.exportPath
-        # 确定导出路径
+        source_dir = _accountPath(sourceBotHash)
         if export_path is None:
-            if not os.path.exists(export_root):
-                os.makedirs(export_root)
-            export_path = os.path.join(export_root, f'account_export_{sourceBotHash}.zip')
-        else:
-            if os.path.isdir(export_path):
-                export_path = os.path.join(export_path, f'account_export_{sourceBotHash}.zip')
-        if os.path.exists(export_path):
-            os.remove(export_path)
-        # 创建压缩包
-        with zipfile.ZipFile(export_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-            for root, dirs, files in os.walk(source_dir):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    relative_path = os.path.relpath(file_path, source_dir)
-                    zipf.write(file_path, relative_path)
-        return True, f'账号数据已导出到: {export_path.replace(chr(92), "/")}'
+            export_path = OlivaDiceMaster.data.exportPath
+            os.makedirs(export_path, exist_ok=True)
+        if os.path.isdir(export_path):
+            export_path = os.path.join(export_path, f'account_export_{sourceBotHash}.zip')
+        with backup.dataSnapshot(account=True):
+            directory = source_dir if os.path.exists(source_dir) else None
+            if not backup.archiveData(directory, export_path, _accountRecords(sourceBotHash)):
+                return False, f'源账号数据不存在: {sourceBotHash}'
+        return True, f'账号数据已导出到: {os.fspath(export_path).replace(chr(92), "/")}'
     except Exception as e:
-        return False, f'导出账号数据失败: {str(e)}'
+        return False, f'导出账号数据失败: {e}'
 
 
-def _performAccountDataImport(source_dir, sourceBotHash, targetBotHash, Proc, overwrite=False):
-    """
-    执行账号数据导入的逻辑
-    """
-    try:
-        # 创建目标目录
-        target_dir = os.path.join(OlivaDiceCore.data.dataDirRoot, targetBotHash)
-        # 备份目标账号数据
-        backup_path = None
-        if os.path.exists(target_dir):
-            backup_base_dir = OlivaDiceMaster.data.exportPath
-            backup_filename = f'account_import_{targetBotHash}.zip'
-            backup_path = os.path.join(backup_base_dir, backup_filename)
-            os.makedirs(backup_base_dir, exist_ok=True)
-            if os.path.exists(backup_path):
-                os.remove(backup_path)
-            # 创建压缩备份
-            with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                for root, dirs, files in os.walk(target_dir):
-                    for file in files:
-                        file_path = os.path.join(root, file)
-                        relative_path = os.path.relpath(file_path, target_dir)
-                        zipf.write(file_path, relative_path)
-            if Proc:
-                Proc.log(2, f'已备份目标账号数据到: {backup_path.replace(chr(92), "/")}')
-        # 先清空内存中目标账号相关的所有数据
-        _clearBotHashFromMemory(targetBotHash)
-        _copyAndReplaceBotHash(source_dir, target_dir, sourceBotHash, targetBotHash)
-        # 重新加载目标账号的数据到内存
+def _readRecord(path):
+    with open(path, 'rb') as stream:
         try:
-            _loadBotHashToMemory(targetBotHash)
-            if Proc:
-                Proc.log(2, f'已重新加载目标账号 {targetBotHash} 的数据到内存')
-        except Exception as reload_error:
-            if Proc:
-                Proc.log(3, f'重新加载数据时出现警告: {str(reload_error)}')
+            record = json.load(stream)
+        except ValueError as e:
+            raise ValueError(f'无法读取 {path}: {e}') from e
+    if not isinstance(record, dict):
+        raise ValueError(f'{path} 的内容不是 JSON 对象')
+    return record
+
+
+def _extractAccount(zip_path, workspace):
+    root = os.path.join(workspace, 'archive')
+    with zipfile.ZipFile(zip_path) as archive:
+        for item in archive.infolist():
+            parts = item.filename.replace('\\', '/').split('/')
+            if not any(part.endswith('.tmp') for part in parts):
+                archive.extract(item, root)
+    # 兼容直接导出的 ZIP 和多包一层账号目录的 ZIP，拒绝空包及误选的整库备份。
+    account_dirs = {'user', 'console', 'extend', 'pcCard', 'censor'}
+    if os.path.isdir(root):
+        names = os.listdir(root)
+        if len(names) == 1 and names[0] not in account_dirs:
+            root = os.path.join(root, names[0])
+    if not any(os.path.isdir(os.path.join(root, name)) for name in account_dirs):
+        raise ValueError('压缩包中没有账号数据目录')
+    return root
+
+
+def _archiveRecords(user_dir, bot):
+    if not os.path.exists(user_dir):
+        return
+    has_records = found = False
+    with os.scandir(user_dir) as entries:
+        for entry in entries:
+            if entry.name.endswith('.tmp'):
+                continue
+            record = _readRecord(entry.path)
+            has_records = True
+            if bot in record:
+                found = True
+                yield entry.name, record
+    if has_records and not found:
+        raise ValueError(f'压缩包的用户记录中未找到源账号 {bot}，请核对源账号 Hash')
+
+
+def _stageAccount(source_dir, sourceBotHash, targetBotHash, workspace, extracted):
+    # 只读取源账号的用户成员。其他账号的副本以本地 Core 数据为准，不能从旧 ZIP 回灌。
+    user_dir = os.path.join(source_dir, 'user')
+    records = _archiveRecords(user_dir, sourceBotHash) if extracted else _accountRecords(sourceBotHash)
+    incoming = {}
+    for key, record in records:
+        member = record[sourceBotHash]
+        if not isinstance(member, dict) or not isinstance(member.get('configNote', {}), dict):
+            raise ValueError(f'用户记录 {key} 的源账号 {sourceBotHash} 数据无效')
+        if sourceBotHash != targetBotHash:
+            member = _replaceHashInData(member, sourceBotHash, targetBotHash)
+        incoming[key] = member
+
+    if extracted:
+        staged = source_dir
+        if os.path.isdir(user_dir):
+            os.replace(user_dir, os.path.join(workspace, 'source_users'))
+    else:
+        def exclude(directory, names):
+            return [name for name in names if name.endswith('.tmp') or (directory == source_dir and name == 'user')]
+
+        staged = os.path.join(workspace, 'incoming')
+        if os.path.exists(source_dir):
+            shutil.copytree(source_dir, staged, ignore=exclude, copy_function=shutil.copyfile)
+        elif incoming:
+            os.mkdir(staged)
+        else:
+            raise ValueError(f'源账号数据不存在: {sourceBotHash}')
+    os.mkdir(os.path.join(staged, 'user'))
+    switch = os.path.join(staged, 'console', 'switch.json')
+    if os.path.exists(switch):
+        _readRecord(switch)
+    # 单卡加载会将坏 JSON 降级为空字典，懒加载甚至不会打开文件；切换目录前必须显式校验。
+    for kind in ('data', 'selection', 'template', 'hiy', 'mh'):
+        directory = os.path.join(staged, 'pcCard', kind)
+        if os.path.exists(directory):
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    _readRecord(entry.path)
+    return staged, incoming
+
+
+@contextmanager
+def _legacyWriteUsers(changes, target, workspace, staged):
+    """先在暂存区写目标用户；其他目录同步现存副本，直到目录与卡切换完成才提交。"""
+    if not changes:
+        yield
+        return
+    copies = {key: dict.fromkeys(record) for key, record in changes.items()}
+    for bot in os.listdir(OlivaDiceCore.data.dataDirRoot):
+        if bot == target:
+            continue
+        directory = os.path.join(_accountPath(bot), 'user')
+        if os.path.isdir(directory):
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name in copies:
+                        copies[entry.name][bot] = None
+
+    write = getattr(OlivaDiceCore.userConfig, 'writeUserConfigDataAtomic', None)
+    with ExitStack() as undo:
+        for key, bots in copies.items():
+            for bot in bots:
+                path = os.path.join(staged if bot == target else _accountPath(bot), 'user', key)
+                if bot != target:
+                    if os.path.exists(path):
+                        previous = os.path.join(workspace, 'copies', bot, key)
+                        os.makedirs(os.path.dirname(previous), exist_ok=True)
+                        shutil.copyfile(path, previous)
+                        undo.callback(os.replace, previous, path)
+                    else:
+                        undo.callback(_removeIfCreated, path)
+                if not changes[key]:
+                    os.remove(path)
+                elif write is not None:
+                    write(path, changes[key])
+                else:
+                    # 3.4 系列仅有整条记录的非原子写入接口。
+                    tmp = os.path.join(workspace, 'user.tmp')
+                    with open(tmp, 'w', encoding='utf-8') as stream:
+                        json.dump(changes[key], stream, ensure_ascii=False, indent=4)
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    os.replace(tmp, path)
+        yield
+        undo.pop_all()
+
+
+def _removeIfCreated(path):
+    if os.path.exists(path):
+        os.remove(path)
+
+
+@contextmanager
+def _legacyAccountImport(target, incoming, workspace, staged):
+    users = OlivaDiceCore.userConfig.dictUserConfigData
+    changes = {key: dict(record) for key, record in _accountRecords(target)}
+    for record in changes.values():
+        del record[target]
+    for key, member in incoming.items():
+        if key not in changes:
+            changes[key] = dict(users.get(key, {}))
+        changes[key][target] = member
+    cards = OlivaDiceCore.pcCard
+    stores = (
+        cards.dictPcCardData,
+        cards.dictPcCardSelection,
+        cards.dictPcCardTemplate,
+        cards.dictPcCardHiy,
+        cards.dictPcCardMH,
+    )
+    with _legacyWriteUsers(changes, target, workspace, staged):
+        yield
+        previous = [store.get(target) for store in stores]
+        try:
+            for store in stores:
+                store[target] = {}
+            directory = os.path.join(_accountPath(target), 'pcCard', 'data')
+            if os.path.isdir(directory):
+                for key in os.listdir(directory):
+                    cards.dataPcCardLoad(target, key)
+        except BaseException:
+            for store, original in zip(stores, previous):
+                if original is None:
+                    store.pop(target, None)
+                else:
+                    store[target] = original
+            raise
+    for key, record in changes.items():
+        if record:
+            users[key] = record
+        else:
+            users.pop(key, None)
+
+
+def _performAccountDataImport(source, sourceBotHash, targetBotHash, Proc, from_zip=False):
+    """新目录与旧目录分开准备，直到 Core 提交成功才释放旧目录。"""
+    target = _accountPath(targetBotHash)
+    export = OlivaDiceMaster.data.exportPath
+    os.makedirs(export, exist_ok=True)
+    workspace = tempfile.mkdtemp(dir=export)
+    previous = os.path.join(workspace, 'previous')
+    retain = False
+    try:
+        if from_zip:
+            extracted = _extractAccount(source, workspace)
+            staged, incoming = _stageAccount(extracted, sourceBotHash, targetBotHash, workspace, True)
+        with backup.dataSnapshot(account=True):
+            if not from_zip:
+                staged, incoming = _stageAccount(source, sourceBotHash, targetBotHash, workspace, False)
+            os.makedirs(OlivaDiceCore.data.dataDirRoot, exist_ok=True)
+            existing = os.path.exists(target)
+            backup_path = os.path.join(export, f'account_import_{targetBotHash}.zip')
+            # 从上次自动备份恢复时，即使本次提交失败，也不能覆盖唯一的恢复源。
+            if from_zip and os.path.exists(backup_path) and os.path.samefile(source, backup_path):
+                backup_path = os.path.join(export, 'previous', os.path.basename(backup_path))
+                os.makedirs(os.path.dirname(backup_path), exist_ok=True)
+            if not backup.archiveData(target if existing else None, backup_path, _accountRecords(targetBotHash)):
+                backup_path = None
+            elif Proc:
+                Proc.log(2, f'已备份目标账号数据到: {backup_path.replace(chr(92), "/")}')
+            importer = getattr(getattr(OlivaDiceCore, 'dataWatch', None), 'accountImport', None)
+            if callable(importer):
+                transaction = importer(targetBotHash, incoming)
+            else:
+                transaction = _legacyAccountImport(targetBotHash, incoming, workspace, staged)
+            installed = False
+            try:
+                with transaction:
+                    if existing:
+                        os.replace(target, previous)
+                    os.replace(staged, target)
+                    installed = True
+            except BaseException as error:
+                try:
+                    if installed:
+                        os.replace(target, staged)
+                    if os.path.exists(previous):
+                        os.replace(previous, target)
+                except OSError as rollback_error:
+                    retain = True
+                    raise RuntimeError(f'{error}；恢复失败: {rollback_error}，已保留 {workspace}') from rollback_error
+                copies = os.path.join(workspace, 'copies')
+                if any(files for _, _, files in os.walk(copies)):
+                    retain = True
+                    raise RuntimeError(f'{error}；未恢复的用户副本已保留至 {copies}') from error
+                raise
         return True, None, backup_path
     except Exception as e:
-        return False, f'执行导入操作失败: {str(e)}', None
-
-
-def _clearBotHashFromMemory(botHash):
-    """
-    清空内存中指定账号的所有数据
-    """
-    try:
-        if hasattr(OlivaDiceCore.userConfig, 'dictUserConfigData'):
-            for userHash in list(OlivaDiceCore.userConfig.dictUserConfigData.keys()):
-                if botHash in OlivaDiceCore.userConfig.dictUserConfigData[userHash]:
-                    del OlivaDiceCore.userConfig.dictUserConfigData[userHash][botHash]
-                    if not OlivaDiceCore.userConfig.dictUserConfigData[userHash]:
-                        del OlivaDiceCore.userConfig.dictUserConfigData[userHash]
-        if hasattr(OlivaDiceCore.pcCard, 'dictPcCardData'):
-            if botHash in OlivaDiceCore.pcCard.dictPcCardData:
-                del OlivaDiceCore.pcCard.dictPcCardData[botHash]
-    except Exception:
-        pass
-
-
-def _loadBotHashToMemory(botHash):
-    """
-    将指定账号的数据加载到内存
-    """
-    try:
-        # 加载用户配置数据
-        user_dir = os.path.join(OlivaDiceCore.data.dataDirRoot, botHash, 'user')
-        if os.path.exists(user_dir):
-            userHash_list = os.listdir(user_dir)
-            for userHash in userHash_list:
-                user_config_path = os.path.join(user_dir, userHash)
-                if os.path.isfile(user_config_path):
-                    try:
-                        with open(user_config_path, 'r', encoding='utf-8') as f:
-                            user_data = json.load(f)
-                        if userHash not in OlivaDiceCore.userConfig.dictUserConfigData:
-                            OlivaDiceCore.userConfig.dictUserConfigData[userHash] = {}
-                        # 只更新该botHash的数据
-                        if botHash in user_data:
-                            OlivaDiceCore.userConfig.dictUserConfigData[userHash][botHash] = user_data[botHash]
-                    except Exception:
-                        pass
-        # 加载人物卡数据
-        pccard_dir = os.path.join(OlivaDiceCore.data.dataDirRoot, botHash, 'pcCard', 'data')
-        if os.path.exists(pccard_dir):
-            pcHash_list = os.listdir(pccard_dir)
-            for pcHash in pcHash_list:
-                try:
-                    OlivaDiceCore.pcCard.dataPcCardLoad(botHash, pcHash)
-                except Exception:
-                    pass
-    except Exception:
-        pass
+        return False, f'执行导入操作失败: {e}', None
+    finally:
+        if not retain:
+            try:
+                shutil.rmtree(workspace)
+            except OSError:
+                logging.exception('清理账号导入临时目录失败: %s', workspace)
 
 
 def importAccountData(sourceBotHash, targetBotHash, Proc, overwrite=False):
@@ -471,24 +636,16 @@ def importAccountData(sourceBotHash, targetBotHash, Proc, overwrite=False):
         if targetBotHash.lower() == 'unity':
             return False, '目标账号不能为unity'
         # 获取进程内的账号列表并验证
-        bot_info_dict = None
-        if Proc:
-            try:
-                bot_info_dict = Proc.Proc_data.get('bot_info_dict', None)
-            except Exception:
-                pass
+        bot_info_dict = getattr(Proc, 'Proc_data', {}).get('bot_info_dict')
         if bot_info_dict is not None:
             if sourceBotHash not in bot_info_dict:
                 return False, f'源账号 {sourceBotHash} 不存在于当前进程的账号列表中'
             if targetBotHash not in bot_info_dict:
                 return False, f'目标账号 {targetBotHash} 不存在于当前进程的账号列表中'
-        # 检查源账号数据是否存在
-        source_dir = os.path.join(OlivaDiceCore.data.dataDirRoot, sourceBotHash)
-        if not os.path.exists(source_dir):
-            return False, f'源账号数据不存在: {sourceBotHash}'
-        # 执行导入
+        if sourceBotHash == targetBotHash:
+            return False, '源账号与目标账号不能相同'
         success, error_msg, backup_path = _performAccountDataImport(
-            source_dir, sourceBotHash, targetBotHash, Proc, overwrite
+            _accountPath(sourceBotHash), sourceBotHash, targetBotHash, Proc
         )
         if not success:
             return False, error_msg
@@ -520,159 +677,32 @@ def importAccountDataFromZip(zip_path, targetBotHash, Proc, overwrite=False, sou
             detected_source_hash = sourceBotHash
         else:
             detected_source_hash = auto_detected_hash
-        if detected_source_hash and detected_source_hash.lower() == 'unity':
+        if not detected_source_hash:
+            return False, '无法识别源账号Hash，请手动指定', auto_detected_hash
+        if targetBotHash is None:
+            if not auto_detected_hash:
+                return False, '无法自动识别Hash，请手动指定目标账号Hash', auto_detected_hash
+            targetBotHash = auto_detected_hash
+        if detected_source_hash.lower() == 'unity':
             return False, '源账号不能为unity', auto_detected_hash
         if targetBotHash.lower() == 'unity':
             return False, '目标账号不能为unity', auto_detected_hash
         # 获取进程内的账号列表并验证
-        bot_info_dict = None
-        if Proc:
-            try:
-                bot_info_dict = Proc.Proc_data.get('bot_info_dict', None)
-            except Exception:
-                pass
+        bot_info_dict = getattr(Proc, 'Proc_data', {}).get('bot_info_dict')
         if bot_info_dict is not None:
             if targetBotHash not in bot_info_dict:
                 return False, f'目标账号 {targetBotHash} 不存在于当前进程的账号列表中', auto_detected_hash
-        temp_dir = tempfile.mkdtemp()
-        try:
-            # 解压到临时目录
-            with zipfile.ZipFile(zip_path, 'r') as zipf:
-                zipf.extractall(temp_dir)
-            # 如果没有指定目标Hash，使用自动识别的Hash
-            if targetBotHash is None:
-                if auto_detected_hash:
-                    targetBotHash = auto_detected_hash
-                else:
-                    return False, '无法自动识别Hash，请手动指定目标账号Hash', auto_detected_hash
-            # 如果压缩包中包含顶层目录，需要找到实际的数据目录
-            source_dir = temp_dir
-            subdirs = [d for d in os.listdir(temp_dir) if os.path.isdir(os.path.join(temp_dir, d))]
-            if len(subdirs) == 1:
-                potential_source = os.path.join(temp_dir, subdirs[0])
-                if (
-                    os.path.exists(os.path.join(potential_source, 'user'))
-                    or os.path.exists(os.path.join(potential_source, 'console'))
-                    or os.path.exists(os.path.join(potential_source, 'extend'))
-                ):
-                    source_dir = potential_source
-            # 获取源Hash
-            if not detected_source_hash:
-                return False, '无法识别源账号Hash，请手动指定', auto_detected_hash
-            # 执行导入
-            success, error_msg, backup_path = _performAccountDataImport(
-                source_dir, detected_source_hash, targetBotHash, Proc, overwrite
-            )
-            if not success:
-                return False, error_msg, auto_detected_hash
-            # 构建结果消息
-            result_msg = f'账号数据已从压缩包导入到 {targetBotHash}\n源账号Hash: {detected_source_hash} -> 目标账号Hash: {targetBotHash}'
-            if backup_path:
-                result_msg += f'\n备份已保存到: {backup_path.replace(chr(92), "/")}'
-
-            return True, result_msg, auto_detected_hash
-        finally:
-            # 清理临时目录
-            try:
-                shutil.rmtree(temp_dir)
-            except Exception:
-                pass
+        success, error_msg, backup_path = _performAccountDataImport(
+            zip_path, detected_source_hash, targetBotHash, Proc, from_zip=True
+        )
+        if not success:
+            return False, error_msg, auto_detected_hash
+        result_msg = f'账号数据已从压缩包导入到 {targetBotHash}\n源账号Hash: {detected_source_hash} -> 目标账号Hash: {targetBotHash}'
+        if backup_path:
+            result_msg += f'\n备份已保存到: {backup_path.replace(chr(92), "/")}'
+        return True, result_msg, auto_detected_hash
     except Exception as e:
-        return False, f'从压缩包导入账号数据失败: {str(e)}', None
-
-
-def _copyAndReplaceBotHash(source_dir, target_dir, sourceBotHash, targetBotHash):
-    """
-    复制目录并替换其中的BotHash
-    """
-    # 在内存中准备所有需要写入的数据
-    files_to_write = {}
-    for root, dirs, files in os.walk(source_dir):
-        rel_path = os.path.relpath(root, source_dir)
-        for file in files:
-            source_file = os.path.join(root, file)
-            if rel_path == '.':
-                file_rel_path = file
-            else:
-                file_rel_path = os.path.join(rel_path, file)
-            target_file = os.path.join(target_dir, file_rel_path)
-            is_user_json = False
-            if rel_path == 'user' or (rel_path.startswith('user' + os.sep) and rel_path.count(os.sep) == 0):
-                if not os.path.isdir(source_file):
-                    is_user_json = True
-            if is_user_json:
-                try:
-                    with open(source_file, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                    processed_data = _procesJsonData(data, sourceBotHash, targetBotHash)
-                    files_to_write[file_rel_path] = (target_file, 'json', processed_data)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    files_to_write[file_rel_path] = (target_file, 'binary', source_file)
-                except Exception:
-                    files_to_write[file_rel_path] = (target_file, 'binary', source_file)
-            else:
-                files_to_write[file_rel_path] = (target_file, 'binary', source_file)
-    # 清空目标目录
-    if os.path.exists(target_dir):
-        for root, dirs, files in os.walk(target_dir):
-            for file in files:
-                file_path = os.path.join(root, file)
-                try:
-                    os.remove(file_path)
-                except Exception:
-                    pass
-    else:
-        os.makedirs(target_dir)
-    # 写入所有文件
-    failed_files = []
-    for file_rel_path, (target_file, data_type, content) in files_to_write.items():
-        target_file_dir = os.path.dirname(target_file)
-        if not os.path.exists(target_file_dir):
-            os.makedirs(target_file_dir)
-        try:
-            if data_type == 'json':
-                with open(target_file, 'w', encoding='utf-8') as f:
-                    json.dump(content, f, ensure_ascii=False, indent=4)
-            else:
-                shutil.copy2(content, target_file)
-        except Exception:
-            failed_files.append(file_rel_path)
-            continue
-    if failed_files:
-        pass
-
-
-def _procesJsonData(data, sourceBotHash, targetBotHash):
-    """
-    递归处理JSON数据，替换BotHash
-    如果targetBotHash == sourceBotHash，直接跳过，保留所有hash
-    如果targetBotHash != sourceBotHash：
-    - 删除targetBotHash的键（如果存在）
-    - 将sourceBotHash的值复制一份，一份保持原样（sourceBotHash），一份经过处理后作为targetBotHash
-    - 保留其他hash键
-    - 递归处理值中的字符串，替换hash
-    """
-    # 如果目标hash和源hash相同，直接跳过，不做任何处理
-    if targetBotHash == sourceBotHash:
-        return data
-    if isinstance(data, dict):
-        result = {}
-        source_value = None
-        for key, value in data.items():
-            if key == targetBotHash:
-                continue
-            if key == sourceBotHash:
-                source_value = copy.deepcopy(value)
-                result[sourceBotHash] = source_value
-            else:
-                result[key] = copy.deepcopy(value)
-        if source_value is not None:
-            copied_value = copy.deepcopy(source_value)
-            processed_copied_value = _replaceHashInData(copied_value, sourceBotHash, targetBotHash)
-            result[targetBotHash] = processed_copied_value
-        return result
-    else:
-        return data
+        return False, f'从压缩包导入账号数据失败: {e}', None
 
 
 def _replaceHashInData(data, oldHash, newHash):

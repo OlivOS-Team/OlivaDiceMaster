@@ -731,8 +731,11 @@ def unity_reply(plugin_event, Proc):
                         # 验证配置项格式
                         validated_value = OlivaDiceMaster.backup.validateBackupConfigItem(config_key, config_value)
                         # 设置配置
-                        OlivaDiceCore.console.setBackupConfigByKey(config_key, validated_value)
-                        OlivaDiceCore.console.saveBackupConfig()
+                        with OlivaDiceMaster.backup.ioLock:
+                            if config_key not in OlivaDiceCore.console.dictBackupConfig.get('unity', {}):
+                                raise ValueError(f'备份配置项不存在: {config_key}')
+                            OlivaDiceCore.console.setBackupConfigByKey(config_key, validated_value)
+                            OlivaDiceCore.console.saveBackupConfig()
                         dictTValue['tConfigKey'] = config_key
                         dictTValue['tConfigValue'] = str(validated_value)
                         tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
@@ -740,7 +743,7 @@ def unity_reply(plugin_event, Proc):
                         )
                         replyMsg(plugin_event, tmp_reply_str)
 
-                    except ValueError as e:
+                    except (ValueError, OSError) as e:
                         dictTValue['tBackupResult'] = str(e)
                         tmp_reply_str = OlivaDiceCore.msgCustomManager.formatReplySTR(
                             dictStrCustom['strMasterBackupConfigSetFailed'], dictTValue
