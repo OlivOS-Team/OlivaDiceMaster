@@ -14,8 +14,8 @@ _  / / /_  /  __  / __ | / /__  /| |_  / / /__  / _  /    __  __/
 @Desc      :   None
 """
 
-OlivaDiceMaster_ver = '3.0.36'
-OlivaDiceMaster_svn = 37
+OlivaDiceMaster_ver = '3.0.37'
+OlivaDiceMaster_svn = 38
 OlivaDiceMaster_ver_short = '%s(%s)' % (str(OlivaDiceMaster_ver), str(OlivaDiceMaster_svn))
 
 OOPM_DEFAULT_INDEX = 'https://api.dice.center/OlivaDiceVer/'

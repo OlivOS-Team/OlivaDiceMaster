@@ -14,15 +14,92 @@ _  / / /_  /  __  / __ | / /__  /| |_  / / /__  / _  /    __  __/
 @Desc      :   备份功能模块
 """
 
+import datetime
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import zipfile
+from contextlib import contextmanager, nullcontext
+
 import OlivaDiceCore
 import OlivaDiceMaster
 
-import os
-import datetime
-import zipfile
-import threading
-import time
-import re
+# 备份和账号切换互斥，锁序为 Master 归档锁 → Core I/O 锁 → 用户锁。
+_archiveLock = threading.Lock()
+ioLock = getattr(getattr(OlivaDiceCore, 'lazyDataStore', None), 'ioLock', None) or threading.RLock()
+
+
+@contextmanager
+def lockedConfig():
+    with ioLock:
+        yield
+
+
+@contextmanager
+def dataSnapshot(account=False):
+    """刷脏后再访问磁盘；读写账号成员期间还需阻止 setter 改动目标数据。"""
+    users = OlivaDiceCore.userConfig
+    user_lock = getattr(users, 'gUserConfigLock', ioLock)
+    with _archiveLock:
+        with ioLock, user_lock if account else nullcontext():
+            if callable(getattr(getattr(OlivaDiceCore, 'dataWatch', None), 'accountImport', None)):
+                users.releaseUnityMsgCount([], 'unity', flagForceWrite=True)
+            else:
+                # 旧版强制刷盘在 I/O 前清空脏列表，失败会丢失待写任务；这里只在成功后清空。
+                with nullcontext() if account else user_lock:
+                    dirty = users.listUserConfigDataUpdate
+                    if dirty:
+                        users.writeUserConfig(users.dictUserConfigData, dirty)
+                        dirty.clear()
+            flush_cards = getattr(OlivaDiceCore.pcCard, 'flushCardWrites', None)
+            if callable(flush_cards):
+                flush_cards()
+            if account:
+                yield
+                return
+        # 全插件目录可能很大。按文件备份，不阻塞 Core 后续原子写入。
+        yield
+
+
+def _walkError(error):
+    raise error
+
+
+def archiveData(source_dir, destination, records=None):
+    """账号包从实际成员生成 user/；普通备份保留整个数据目录。调用方已在 dataSnapshot 内。"""
+    tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(destination)), suffix='.tmp', delete=False)
+    try:
+        with tmp, zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as archive:
+            if records is not None:
+                # 同一用户的生效记录可能仅存在于另一个账号，甚至没有本账号的物理目录。
+                for key, record in records:
+                    archive.writestr(f'user/{key}', json.dumps(record, ensure_ascii=False, indent=4))
+                if not archive.filelist:
+                    if source_dir is None:
+                        return False
+                    archive.writestr('user/', b'')
+            tree = os.walk(source_dir, onerror=_walkError) if source_dir is not None else ()
+            for root, dirs, files in tree:
+                if records is not None and root == source_dir and 'user' in dirs:
+                    dirs.remove('user')
+                dirs[:] = [name for name in dirs if not name.endswith('.tmp')]
+                empty = not dirs
+                for name in files:
+                    if not name.endswith('.tmp'):
+                        path = os.path.join(root, name)
+                        archive.write(path, os.path.relpath(path, source_dir))
+                        empty = False
+                if empty and root != source_dir:
+                    archive.write(root, os.path.relpath(root, source_dir))
+        os.replace(tmp.name, destination)
+        return True
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
+
 
 # 全局变量控制备份线程的停止
 _backup_thread_stop_event = threading.Event()
@@ -51,20 +128,11 @@ def createBackup(Proc):
         # 确保目录存在
         if not os.path.exists(backup_dir):
             os.makedirs(backup_dir, exist_ok=True)
-        if not os.path.exists(source_dir):
-            return False, f'备份源目录不存在: {source_dir}'
-        # 创建备份文件完整路径
-        backup_file_path = os.path.join(backup_dir, backup_filename)
-        # 创建ZIP备份
-        with zipfile.ZipFile(backup_file_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-            for root, dirs, files in os.walk(source_dir):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    # 计算相对路径
-                    relative_path = os.path.relpath(file_path, source_dir)
-                    zipf.write(file_path, relative_path)
-        # 管理备份数量限制
-        manageBackupCount(Proc)
+        with dataSnapshot():
+            if not os.path.isdir(source_dir):
+                return False, f'备份源目录不存在: {source_dir}'
+            archiveData(source_dir, os.path.join(backup_dir, backup_filename))
+            manageBackupCount(Proc)
         return True, f'备份创建成功: {backup_filename}'
 
     except Exception as e:
@@ -190,6 +258,7 @@ def _calculateBackupSchedule(Proc):
         return False, None, False
 
 
+@lockedConfig()
 def shouldBackupToday(Proc):
     """
     检查今天是否应该进行备份（内存优化版）
@@ -232,9 +301,6 @@ def shouldBackupToday(Proc):
                     # 自动备份开启时，显示完整信息
                     Proc.log(2, f'备份计划已更新: 自动备份=开启, 今日需备份={should_backup}, 下次备份时间={next_time}')
 
-            # 显式清理局部变量，帮助垃圾回收
-            del should_backup, next_time, config_valid, is_backup_enabled
-
         # 获取返回值并清理引用
         result_should_backup = _backup_schedule_cache['should_backup_today']
         result_next_time = _backup_schedule_cache['next_backup_time']
@@ -263,6 +329,7 @@ def clearBackupCache():
     })
 
 
+@lockedConfig()
 def checkConfigChanged():
     """
     轻量级配置变更检查，只检查配置哈希是否变更（内存优化版）
@@ -340,42 +407,23 @@ def autoBackupTimer(Proc):
             if _backup_thread_stop_event.wait(1.0):  # 等待1秒或直到停止事件被设置
                 break
 
-            # 每秒进行轻量级配置检查（只有配置变更时才进行完整计算）
-            if checkConfigChanged():
-                if Proc:
-                    Proc.log(2, '检测到备份配置变更，更新缓存')
-                shouldBackupToday(Proc)  # 只在配置变更时才调用完整计算
-
-            # 检查备份开关状态
-            is_backup_enabled = OlivaDiceCore.console.getBackupConfigByKey('isBackup')
-            if is_backup_enabled is None:
-                is_backup_enabled = 0  # 默认开启自动备份
-
-            # 如果自动备份被关闭，则跳过备份执行检查
-            if is_backup_enabled == 1:
-                continue
-
-            # 获取当前时间（HH:MM:SS格式）
-            current_time = time.strftime('%H:%M:%S', time.localtime())
-
-            # 获取备份时间配置
-            backup_time_str = OlivaDiceCore.console.getBackupConfigByKey('backupTime')
-            if backup_time_str:
-                # 在备份时间点检查是否需要备份
-                if current_time == backup_time_str and last_backup_check != backup_time_str:
-                    last_backup_check = backup_time_str
-                    should_backup, _ = shouldBackupToday(Proc)
-                    if should_backup:
-                        success, result = createBackup(Proc)
-                        if success:
-                            if Proc:
-                                Proc.log(2, f'自动备份完成: {result}')
-                        else:
-                            if Proc:
-                                Proc.log(2, f'自动备份失败: {result}')
-                elif current_time != backup_time_str:
-                    # 重置检查标记，允许下次备份时间再次检查
+            with ioLock:
+                if checkConfigChanged():
+                    shouldBackupToday(Proc)
+                if OlivaDiceCore.console.getBackupConfigByKey('isBackup') == 1:
+                    continue
+                backup_time = OlivaDiceCore.console.getBackupConfigByKey('backupTime')
+                if not backup_time or time.strftime('%H:%M:%S') != backup_time:
                     last_backup_check = None
+                    continue
+                if last_backup_check == backup_time:
+                    continue
+                last_backup_check = backup_time
+                should_backup, _ = shouldBackupToday(Proc)
+            if should_backup:
+                success, result = createBackup(Proc)
+                if Proc:
+                    Proc.log(2, f'自动备份{"完成" if success else "失败"}: {result}')
 
         except Exception as e:
             if Proc:
@@ -387,6 +435,7 @@ def autoBackupTimer(Proc):
         Proc.log(2, '自动备份定时器已停止')
 
 
+@lockedConfig()
 def getBackupInfo(Proc):
     """
     获取备份系统信息（优化版：优先使用缓存，避免不必要的计算）
@@ -407,22 +456,10 @@ def getBackupInfo(Proc):
         info_lines.append(f'自动备份时间: {backup_time}')
         info_lines.append(f'最大备份数量: {max_backup_count}')
 
-        # 优先从缓存获取备份状态信息
-        should_backup, next_backup_time, cache_valid = getCachedBackupStatus()
-
-        if cache_valid:
-            # 使用缓存数据，避免重新计算
-            info_lines.append(f'今天是否需要备份: {"是" if should_backup else "否"}')
-            if next_backup_time:
-                info_lines.append(f'下次备份时间: {next_backup_time}')
-        else:
-            # 缓存无效时才进行计算（这种情况应该很少发生）
-            should_backup, next_backup_time = shouldBackupToday(Proc)
-            info_lines.append(f'今天是否需要备份: {"是" if should_backup else "否"}')
-            if next_backup_time:
-                info_lines.append(f'下次备份时间: {next_backup_time}')
-            else:
-                info_lines.append('下次备份时间: 配置无效或未设置')
+        # 同时核对日期和配置，避免定时线程下一次检查前展示旧计划。
+        should_backup, next_backup_time = shouldBackupToday(Proc)
+        info_lines.append(f'今天是否需要备份: {"是" if should_backup else "否"}')
+        info_lines.append(f'下次备份时间: {next_backup_time or "配置无效或未设置"}')
 
         # 检查今天是否已备份
         has_backup = hasBackupToday(Proc)
@@ -502,12 +539,12 @@ def initBackupSystem(Proc):
         # 重置停止事件
         _backup_thread_stop_event.clear()
 
-        # 初始化备份配置
-        OlivaDiceCore.console.initBackupConfig()
-        OlivaDiceCore.console.readBackupConfig()
-
-        # 清理缓存，确保使用最新配置
-        clearBackupCache()
+        with ioLock:
+            # 新版由 Core 统一初始化和刷新，避免重复读取覆盖刚刚提交的配置。
+            if not hasattr(OlivaDiceCore, 'configCache'):
+                OlivaDiceCore.console.initBackupConfig()
+                OlivaDiceCore.console.readBackupConfig()
+            clearBackupCache()
 
         if Proc:
             Proc.log(2, '备份系统初始化成功，启动自动备份定时器')
